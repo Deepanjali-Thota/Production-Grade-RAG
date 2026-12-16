@@ -11,6 +11,13 @@ from langchain_core.output_parsers import StrOutputParser
 from src.retrieval.hybrid_search import build_reranked_retriever
 # Settings and the versioned prompt live in config/settings.yaml and config/prompts.yaml
 from src.config import SETTINGS, PROMPT_VERSION, PROMPT_TEMPLATE
+from src.retrieval.hybrid_search import RERANKER
+
+# Tracing: every question becomes one trace in Langfuse (keys come from .env)
+from langfuse import get_client
+from langfuse.langchain import CallbackHandler
+
+langfuse = get_client()
 
 FINAL_K = SETTINGS["retrieval"]["final_k"]
 MIN_RELEVANCE = SETTINGS["enforcement"]["min_relevance"]
@@ -100,17 +107,31 @@ def retrieve(question):
     keys = detect_companies(question)
     if not keys:
         print("   (no company detected in the question -> searching all documents)")
-        return build_reranked_retriever(final_k=FINAL_K).invoke(question)
+        searches = [(None, question, FINAL_K, None)]
+    else:
+        per_company = max(1, FINAL_K // len(keys))   # share the 10 slots fairly between companies
+        searches = []
+        for key in keys:
+            entry = COMPANY_INDEX[key]
+            company_question = question_for_company(question, key)
+            print(f"   -> searching only {entry['name']} ({len(entry['sources'])} document(s)), top {per_company}")
+            print(f"      query: {company_question}")
+            searches.append((entry["name"], company_question, per_company, entry["sources"]))
 
-    per_company = max(1, FINAL_K // len(keys))   # share the 10 slots fairly between companies
     docs = []
-    for key in keys:
-        entry = COMPANY_INDEX[key]
-        company_question = question_for_company(question, key)
-        print(f"   -> searching only {entry['name']} ({len(entry['sources'])} document(s)), top {per_company}")
-        print(f"      query: {company_question}")
-        retriever = build_reranked_retriever(final_k=per_company, sources=entry["sources"])
-        docs.extend(retriever.invoke(company_question))
+    for company, query, k, sources in searches:
+        with langfuse.start_as_current_observation(as_type="retriever", name="hybrid-search-rerank") as span:
+            retriever = build_reranked_retriever(final_k=k, sources=sources)
+            # The callback records the BM25, vector and fused (pre-rerank) results as child steps
+            found = retriever.invoke(query, config={"callbacks": [CallbackHandler()]})
+            span.update(
+                input={"query": query, "company": company or "all documents", "top_k": k},
+                output=[{"source": d.metadata.get("source"),
+                         "chunk_id": d.metadata.get("chunk_id"),
+                         "page": page_label(d.metadata.get("source"), d.metadata.get("chunk_id")),
+                         "relevance": d.metadata.get("relevance_score")} for d in found],
+            )
+        docs.extend(found)
     return docs
 
 def company_of(source):
@@ -240,37 +261,74 @@ def get_chain():
         _chain = prompt | build_llm() | StrOutputParser()
     return _chain
 
+def llm_name():
+    cfg = SETTINGS["llm"]
+    provider = cfg.get("provider", "ollama").lower()
+    return f"cohere:{cfg['cohere_model']}" if provider == "cohere" else f"ollama:{cfg['model']}"
+
 def answer_question(question):
     """
     Runs the whole pipeline for one question and returns a dict:
       answer    - final text shown to the user (the refusal message if refused)
       refused   - True if the system refused to answer
-      reason    - why it refused ("no_evidence" or "failed_checks"), else None
+      reason    - why it refused ("no_evidence", "failed_checks" or "no_answer_in_excerpts"), else None
       contexts  - text of the chunks given to the LLM (used by the evaluation)
       sources   - [{"ref", "label", "relevance"}] for the excerpts the answer cites
       removed   - [(claim, reason)] claims dropped by the citation checks
+    Every call is recorded as one trace in Langfuse.
     """
+    with langfuse.start_as_current_observation(as_type="span", name="rag-query") as root:
+        result = _run_pipeline(question)
+        root.update(
+            input=question,
+            output=result["answer"],
+            metadata={
+                "prompt_version": PROMPT_VERSION,
+                "llm": llm_name(),
+                "reranker": RERANKER,
+                "final_k": FINAL_K,
+                "refused": result["refused"],
+                "refusal_reason": result["reason"],
+                "claims_removed": len(result["removed"]),
+                "sources_cited": len(result["sources"]),
+            },
+        )
+    return result
+
+def _run_pipeline(question):
     result = {"question": question, "answer": "", "refused": False, "reason": None,
               "contexts": [], "sources": [], "removed": []}
 
     # Gate 1: evidence. Refuse without calling the LLM if no chunk is relevant enough.
-    docs = apply_evidence_gate(retrieve(question))
+    retrieved = retrieve(question)
+    with langfuse.start_as_current_observation(as_type="guardrail", name="evidence-gate") as span:
+        docs = apply_evidence_gate(retrieved)
+        span.update(input={"retrieved": len(retrieved), "min_relevance": MIN_RELEVANCE},
+                    output={"kept": len(docs), "dropped": len(retrieved) - len(docs)})
     if not docs:
         result.update(answer=REFUSAL_NO_EVIDENCE, refused=True, reason="no_evidence")
         return result
     result["contexts"] = [doc.page_content for doc in docs]
 
-    # Not streamed: the answer must pass the citation checks before it is shown
-    raw_answer = get_chain().invoke({"context": format_docs(docs), "question": question})
+    # Not streamed: the answer must pass the citation checks before it is shown.
+    # The callback records the exact prompt, the raw answer and token usage.
+    raw_answer = get_chain().invoke(
+        {"context": format_docs(docs), "question": question},
+        config={"callbacks": [CallbackHandler()], "run_name": "generate-answer"},
+    )
 
     # Gate 2: citations. Drop claims that fail their checks; refuse if more than half fail.
-    kept, removed, total_claims = check_claims(raw_answer, docs)
+    with langfuse.start_as_current_observation(as_type="guardrail", name="citation-check") as span:
+        kept, removed, total_claims = check_claims(raw_answer, docs)
+        span.update(input={"total_claims": total_claims},
+                    output={"removed_count": len(removed),
+                            "removed": [{"claim": c[:200], "reason": r} for c, r in removed]})
     result["removed"] = removed
     if total_claims and len(removed) > total_claims * MAX_REMOVED_FRACTION:
         result.update(answer=REFUSAL_FAILED_CHECKS, refused=True, reason="failed_checks")
         return result
 
-        # The model found nothing to say (only "No relevant information..." lines): that is a refusal too
+    # The model found nothing to say (only "No relevant information..." lines): that is a refusal too
     if total_claims == len(removed):
         result.update(answer=REFUSAL_NO_EVIDENCE, refused=True, reason="no_answer_in_excerpts")
         return result
@@ -307,6 +365,8 @@ def main():
         print("Sources:")
         for s in result["sources"]:
             print(f"  [{s['ref']}] {s['label']} | relevance {s['relevance']}")
+
+    langfuse.flush()   # send the trace before the script exits
 
 if __name__ == "__main__":
     main()
