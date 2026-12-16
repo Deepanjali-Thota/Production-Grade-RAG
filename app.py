@@ -275,13 +275,23 @@ def answer_question(question):
       contexts  - text of the chunks given to the LLM (used by the evaluation)
       sources   - [{"ref", "label", "relevance"}] for the excerpts the answer cites
       removed   - [(claim, reason)] claims dropped by the citation checks
+      claims_total - number of claim lines the LLM wrote (0 if it was never called)
     Every call is recorded as one trace in Langfuse.
     """
     with langfuse.start_as_current_observation(as_type="span", name="rag-query") as root:
-        result = _run_pipeline(question)
+        try:
+            result = _run_pipeline(question)
+        except Exception as e:
+            # Failure rate: a crash is recorded on the trace before the error is raised again
+            root.update(input=question, level="ERROR", status_message=f"{type(e).__name__}: {e}",
+                        version=PROMPT_VERSION)
+            root.score_trace(name="error", value=1, data_type="NUMERIC")
+            raise
+
         root.update(
             input=question,
             output=result["answer"],
+            version=PROMPT_VERSION,   # lets Langfuse compare metrics between prompt versions
             metadata={
                 "prompt_version": PROMPT_VERSION,
                 "llm": llm_name(),
@@ -293,11 +303,24 @@ def answer_question(question):
                 "sources_cited": len(result["sources"]),
             },
         )
+        record_quality_scores(root, result)
     return result
+
+def record_quality_scores(root, result):
+    """Per-query quality scores; Langfuse charts their averages over time."""
+    root.score_trace(name="error", value=0, data_type="NUMERIC")
+    root.score_trace(name="refused", value=1 if result["refused"] else 0, data_type="NUMERIC",
+                     comment=result["reason"])
+    # Citation coverage: share of the answer's claims that passed the citation checks.
+    # Only scored when the LLM produced claims (an evidence refusal has nothing to cover).
+    total = result.get("claims_total", 0)
+    if total:
+        coverage = (total - len(result["removed"])) / total
+        root.score_trace(name="citation_coverage", value=round(coverage, 4), data_type="NUMERIC")
 
 def _run_pipeline(question):
     result = {"question": question, "answer": "", "refused": False, "reason": None,
-              "contexts": [], "sources": [], "removed": []}
+              "contexts": [], "sources": [], "removed": [], "claims_total": 0}
 
     # Gate 1: evidence. Refuse without calling the LLM if no chunk is relevant enough.
     retrieved = retrieve(question)
@@ -324,6 +347,7 @@ def _run_pipeline(question):
                     output={"removed_count": len(removed),
                             "removed": [{"claim": c[:200], "reason": r} for c, r in removed]})
     result["removed"] = removed
+    result["claims_total"] = total_claims
     if total_claims and len(removed) > total_claims * MAX_REMOVED_FRACTION:
         result.update(answer=REFUSAL_FAILED_CHECKS, refused=True, reason="failed_checks")
         return result
