@@ -196,7 +196,7 @@ Tracing is off when the Langfuse keys are missing (as in CI): the client logs a 
 ### Other findings from the traces
 
 - **Cold start dominates latency.** The first search in each process takes 13-50 s (loading the embedding model, Chroma and the BM25 index); later searches take about 1 s. This explains the high P95 for one-off CLI runs; a long-running server pays it once.
-- **Company-name removal leaves broken queries.** To search one company at a time, the question is rewritten without other company names, which can leave gaps ("What risks does face in...", "total net lease cost for and for in fiscal 2026").
+- **Company-name removal left broken queries (fixed).** To search one company at a time, the question is rewritten without other company names, which left gaps ("What risks does face in...", "total net lease cost for and for in fiscal 2026"). The rewrite now keeps the target company in place and removes other companies together with the word that joined them ("total net lease cost for FedEx Corporation in fiscal 2026"). On the CI subset, faithfulness (0.963 vs 0.964) and answer rate (1.0) were unchanged, within run-to-run noise.
 - **The evidence gate rarely refuses.** With `min_relevance: 0.10`, all three unanswerable CI questions passed the gate with 10 of 10 chunks (reranker scores about 0.2-0.4), so each one paid for an LLM call (about $0.03) only to get "No relevant information". A higher threshold could refuse them for free, if it does not also refuse answerable questions.
 
 ## Known limitations

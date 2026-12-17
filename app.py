@@ -87,21 +87,64 @@ def detect_companies(question):
     return found
 
 def question_for_company(question, key):
-    """Rewrite the question so it names only ONE company (other names lower the reranker's scores)."""
+    """
+    Rewrite the question so it names only ONE company (other names lower the reranker's scores).
+    Other companies are removed together with the word that joined them ("for FedEx and for Intuit"
+    -> "for FedEx"), and the target company keeps its place in the sentence, so no gaps like
+    "What risks does face..." are left behind. If the question does not already use the company's
+    full name, its first mention is replaced by it ("Cisco's" -> "Cisco Systems, Inc.'s").
+    """
     # Plain ASCII copy, so "Estée Lauder’s" matches the alias "estee lauder"
     q = unicodedata.normalize("NFKD", question.replace("’", "'")).encode("ascii", "ignore").decode()
     legal = "|".join(sorted((re.escape(w) for w in LEGAL_WORDS if w != "the"), key=len, reverse=True))
-    # A mention is: optional "The", the alias, optional legal words ("Corporation", ", Inc."), optional 's
+    # A mention is: optional "The", the alias, optional 's, optional legal words ("Corporation", ", Inc."), optional 's
     tail = rf"(?:'s)?(?:[\s,]+(?:{legal})\b\.?)*(?:'s)?"
+
+    # 1. Replace every company mention with a marker: \x00T<n>\x00 (target) or \x00O<n>\x00 (other company)
+    mentions = []   # original text of each mention, indexed by <n>
+    def marker(alias_key):
+        def repl(m):
+            mentions.append(m.group(0))
+            kind = "T" if alias_key == key else "O"
+            return f"\x00{kind}{len(mentions) - 1}\x00"
+        return repl
     for alias in sorted(COMPANY_ALIASES, key=len, reverse=True):   # longest first: "micron technology" before "micron"
-        q = re.sub(rf"(?:\bthe\s+)?\b{re.escape(alias)}\b{tail}", "\x00", q, flags=re.IGNORECASE)
-    # "Cisco, FedEx and P&G" -> one marker, then remove it
-    q = re.sub(r"\x00(?:\s*(?:,|\band\b|\bor\b|&)\s*\x00)*", "\x00", q, flags=re.IGNORECASE)
-    q = re.sub(r"\s+", " ", q.replace("\x00", "")).strip()
-    # Drop connectors left dangling at the end, e.g. "...disruptions for and ?" -> "...disruptions"
-    q = re.sub(r"(?:\s*(?:,|\band\b|\bor\b|\bfor\b|\bof\b|\bat\b|\bbetween\b))+\s*[?.!]*$", "", q, flags=re.IGNORECASE)
-    q = q.rstrip(" ?.!")
-    return f"{q} for {COMPANY_INDEX[key]['name']}?"
+        pattern = rf"(?:\bthe\s+)?\b{re.escape(alias)}\b{tail}"
+        q = re.sub(pattern, marker(COMPANY_ALIASES[alias]), q, flags=re.IGNORECASE)
+
+    target = r"\x00T\d+\x00"
+    other = r"\x00O\d+\x00"
+    joiner = r"(?:,|\band\b|\bor\b|\bvs\.?|\bversus\b|&)"
+    prep = r"(?:(?:for|of|at|from|to)\s+)?"
+    had_others = re.search(other, q) is not None
+
+    # 2. "between Cisco and Palo Alto" -> "for Cisco"
+    q = re.sub(rf"\bbetween\s+({target})\s+and\s+{other}", r"for \1", q, flags=re.IGNORECASE)
+    q = re.sub(rf"\bbetween\s+{other}\s+and\s+({target})", r"for \1", q, flags=re.IGNORECASE)
+    # 3. Remove other companies with the joiner in front ("Cisco and FedEx" -> "Cisco") ...
+    q = re.sub(rf"\s*{joiner}\s*{prep}{other}", "", q, flags=re.IGNORECASE)
+    # ... then with the joiner after them ("FedEx and for Intuit" -> "Intuit")
+    q = re.sub(rf"{other}\s*{joiner}\s*{prep}", "", q, flags=re.IGNORECASE)
+    q = re.sub(other, "", q)   # anything left over
+    if had_others:             # "How much did Cisco and Nike each pay" -> "How much did Cisco pay"
+        q = re.sub(r"\beach\s+", "", q, flags=re.IGNORECASE)
+
+    # 4. Put the target company's mentions back; use the full name if the question doesn't already
+    name = COMPANY_INDEX[key]["name"]
+    plain_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    found = re.findall(target, q)
+    has_full_name = any(plain_name in mentions[int(t[2:-1])].lower() for t in found)
+    for i, t in enumerate(found):
+        text = mentions[int(t[2:-1])]
+        if i == 0 and not has_full_name:
+            text = name + ("'s" if text.lower().endswith("'s") else "")
+        q = q.replace(t, text, 1)
+
+    q = re.sub(r"\s+", " ", q)
+    q = re.sub(r"\s+([,.?!])", r"\1", q).strip()
+    if not found:   # the company was not named in a way we could find: fall back to appending it
+        q = f"{q.rstrip(' ?.!')} for {name}?"
+    return q
 
 def retrieve(question):
     keys = detect_companies(question)
